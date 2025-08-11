@@ -1,304 +1,130 @@
-/*
- * SPDX-FileCopyrightText: 2022-2023 Espressif Systems (Shanghai) CO LTD
- *
- * SPDX-License-Identifier: Apache-2.0
- */
-
 #include <stdio.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <string.h>
+#include <inttypes.h>
 #include "esp_system.h"
 #include "nvs_flash.h"
 #include "esp_event.h"
 #include "esp_netif.h"
+#include "esp_wifi.h"
 #include "protocol_examples_common.h"
 #include "esp_log.h"
 #include "mqtt_client.h"
-#include "mqtt5_client.h"
 #include "driver/gpio.h"
-#define BLINK_GPIO 2
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "freertos/queue.h"
 
-static const char *TAG = "mqtt5_example";
+#define BTN_GPIO GPIO_NUM_4
+#define MQTT_TOPIC "ifpe/ads/embarcados/esp32/btn_emr"
+#define TAG "MQTT_Interrupt_Example"
+#define DEBOUNCE_TIME_MS 50
+static esp_mqtt_client_handle_t client_handle = NULL;
+static bool mqtt_connected = false;
+static QueueHandle_t gpio_evt_queue = NULL;
 
-static void log_error_if_nonzero(const char *message, int error_code)
+static void IRAM_ATTR gpio_isr_handler(void *arg)
 {
-    if (error_code != 0)
-    {
-        ESP_LOGE(TAG, "Last error %s: 0x%x", message, error_code);
-    }
+    uint32_t gpio_num = (uint32_t)arg;
+    xQueueSendFromISR(gpio_evt_queue, &gpio_num, NULL);
 }
 
-static esp_mqtt5_user_property_item_t user_property_arr[] = {
-    {"board", "esp32"},
-    {"u", "user"},
-    {"p", "password"}};
-
-#define USE_PROPERTY_ARR_SIZE sizeof(user_property_arr) / sizeof(esp_mqtt5_user_property_item_t)
-
-static esp_mqtt5_publish_property_config_t publish_property = {
-    .payload_format_indicator = 1,
-    .message_expiry_interval = 1000,
-    .topic_alias = 0,
-    .response_topic = "/topic/test/response",
-    .correlation_data = "123456",
-    .correlation_data_len = 6,
-};
-
-static esp_mqtt5_subscribe_property_config_t subscribe_property = {
-    .subscribe_id = 25555,
-    .no_local_flag = false,
-    .retain_as_published_flag = false,
-    .retain_handle = 0,
-    .is_share_subscribe = true,
-    .share_name = "group1",
-};
-
-static esp_mqtt5_subscribe_property_config_t subscribe1_property = {
-    .subscribe_id = 25555,
-    .no_local_flag = true,
-    .retain_as_published_flag = false,
-    .retain_handle = 0,
-};
-
-static esp_mqtt5_unsubscribe_property_config_t unsubscribe_property = {
-    .is_share_subscribe = true,
-    .share_name = "group1",
-};
-
-static esp_mqtt5_disconnect_property_config_t disconnect_property = {
-    .session_expiry_interval = 60,
-    .disconnect_reason = 0,
-};
-
-static void print_user_property(mqtt5_user_property_handle_t user_property)
+static void mqtt_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
 {
-    if (user_property)
-    {
-        uint8_t count = esp_mqtt5_client_get_user_property_count(user_property);
-        if (count)
-        {
-            esp_mqtt5_user_property_item_t *item = malloc(count * sizeof(esp_mqtt5_user_property_item_t));
-            if (esp_mqtt5_client_get_user_property(user_property, item, &count) == ESP_OK)
-            {
-                for (int i = 0; i < count; i++)
-                {
-                    esp_mqtt5_user_property_item_t *t = &item[i];
-                    ESP_LOGI(TAG, "key is %s, value is %s", t->key, t->value);
-                    free((char *)t->key);
-                    free((char *)t->value);
-                }
-            }
-            free(item);
-        }
-    }
-}
-
-/*
- * @brief Event handler registered to receive MQTT events
- *
- *  This function is called by the MQTT client event loop.
- *
- * @param handler_args user data registered to the event.
- * @param base Event base for the handler(always MQTT Base in this example).
- * @param event_id The id for the received event.
- * @param event_data The data for the event, esp_mqtt_event_handle_t.
- */
-static void mqtt5_event_handler(void *handler_args, esp_event_base_t base, int32_t event_id, void *event_data)
-{
-    ESP_LOGD(TAG, "Event dispatched from event loop base=%s, event_id=%" PRIi32, base, event_id);
     esp_mqtt_event_handle_t event = event_data;
-    esp_mqtt_client_handle_t client = event->client;
-    int msg_id;
-
-    ESP_LOGD(TAG, "free heap size is %" PRIu32 ", minimum %" PRIu32, esp_get_free_heap_size(), esp_get_minimum_free_heap_size());
     switch ((esp_mqtt_event_id_t)event_id)
     {
     case MQTT_EVENT_CONNECTED:
         ESP_LOGI(TAG, "MQTT_EVENT_CONNECTED");
-        ESP_LOGI(TAG, "Subscribing to topic /ifpe/ads/embarcados/esp32/led");
-        msg_id = esp_mqtt_client_subscribe(client, "/ifpe/ads/embarcados/esp32/led", 1);
-        ESP_LOGI(TAG, "sent subscribe successful, msg_id=%d", msg_id);
+        mqtt_connected = true;
         break;
     case MQTT_EVENT_DISCONNECTED:
         ESP_LOGI(TAG, "MQTT_EVENT_DISCONNECTED");
-        print_user_property(event->property->user_property);
-        break;
-    case MQTT_EVENT_SUBSCRIBED:
-        ESP_LOGI(TAG, "MQTT_EVENT_SUBSCRIBED, msg_id=%d", event->msg_id);
-        print_user_property(event->property->user_property);
-        esp_mqtt5_client_set_publish_property(client, &publish_property);
-        msg_id = esp_mqtt_client_publish(client, "/topic/qos0", "data", 0, 0, 0);
-        ESP_LOGI(TAG, "sent publish successful, msg_id=%d", msg_id);
-        break;
-    case MQTT_EVENT_UNSUBSCRIBED:
-        ESP_LOGI(TAG, "MQTT_EVENT_UNSUBSCRIBED, msg_id=%d", event->msg_id);
-        print_user_property(event->property->user_property);
-        esp_mqtt5_client_set_user_property(&disconnect_property.user_property, user_property_arr, USE_PROPERTY_ARR_SIZE);
-        esp_mqtt5_client_set_disconnect_property(client, &disconnect_property);
-        esp_mqtt5_client_delete_user_property(disconnect_property.user_property);
-        disconnect_property.user_property = NULL;
-        esp_mqtt_client_disconnect(client);
-        break;
-    case MQTT_EVENT_PUBLISHED:
-        ESP_LOGI(TAG, "MQTT_EVENT_PUBLISHED, msg_id=%d", event->msg_id);
-        print_user_property(event->property->user_property);
-        break;
-    case MQTT_EVENT_DATA:
-        // Lida com os dados recebidos
-        ESP_LOGI(TAG, "MQTT_EVENT_DATA");
-        ESP_LOGI(TAG, "TOPIC=%.*s\r\n", event->topic_len, event->topic);
-        ESP_LOGI(TAG, "DATA=%.*s\r\n", event->data_len, event->data);
-        // Verifica se o tópico é o esperado
-        if (strncmp(event->topic, "/ifpe/ads/embarcados/esp32/led", event->topic_len) == 0)
-        {
-            // Verifica se os dados recebidos são válidos
-            if (event->data_len == 1)
-            {
-                // Lógica para ligar ou desligar o LED
-                if (strncmp(event->data, "1", 1) == 0)
-                {
-                    ESP_LOGI(TAG, "Comando recebido: Ligar LED\n");
-                    gpio_set_level(BLINK_GPIO, 1);
-                }
-                else if (strncmp(event->data, "0", 1) == 0)
-                {
-                    ESP_LOGI(TAG, "Comando recebido: Desligar LED\n");
-                    gpio_set_level(BLINK_GPIO, 0);
-                }
-            }
-            // Caso contrário, loga um aviso
-            else
-            {
-                ESP_LOGW(TAG, "Mensagem recebida com tamanho inesperado: %d", event->data_len);
-            }
-        }
-        break;
-    case MQTT_EVENT_ERROR:
-        ESP_LOGI(TAG, "MQTT_EVENT_ERROR");
-        print_user_property(event->property->user_property);
-        ESP_LOGI(TAG, "MQTT5 return code is %d", event->error_handle->connect_return_code);
-        if (event->error_handle->error_type == MQTT_ERROR_TYPE_TCP_TRANSPORT)
-        {
-            log_error_if_nonzero("reported from esp-tls", event->error_handle->esp_tls_last_esp_err);
-            log_error_if_nonzero("reported from tls stack", event->error_handle->esp_tls_stack_err);
-            log_error_if_nonzero("captured as transport's socket errno", event->error_handle->esp_transport_sock_errno);
-            ESP_LOGI(TAG, "Last errno string (%s)", strerror(event->error_handle->esp_transport_sock_errno));
-        }
+        mqtt_connected = false;
         break;
     default:
-        ESP_LOGI(TAG, "Other event id:%d", event->event_id);
+        ESP_LOGI(TAG, "Outro evento MQTT id: %d", event->event_id);
         break;
     }
 }
 
-static void mqtt5_app_start(void)
+static void button_publish_task(void *arg)
 {
-    esp_mqtt5_connection_property_config_t connect_property = {
-        .session_expiry_interval = 10,
-        .maximum_packet_size = 1024,
-        .receive_maximum = 65535,
-        .topic_alias_maximum = 2,
-        .request_resp_info = true,
-        .request_problem_info = true,
-        .will_delay_interval = 10,
-        .payload_format_indicator = true,
-        .message_expiry_interval = 10,
-        .response_topic = "/test/response",
-        .correlation_data = "123456",
-        .correlation_data_len = 6,
-    };
+    uint32_t io_num;
+    static uint32_t last_isr_time = 0;
 
-    esp_mqtt_client_config_t mqtt5_cfg = {
-        .broker.address.uri = CONFIG_BROKER_URL,
-        .session.protocol_ver = MQTT_PROTOCOL_V_5,
-        .network.disable_auto_reconnect = true,
-        .credentials.username = "123",
-        .credentials.authentication.password = "456",
-        .session.last_will.topic = "/topic/will",
-        .session.last_will.msg = "i will leave",
-        .session.last_will.msg_len = 12,
-        .session.last_will.qos = 1,
-        .session.last_will.retain = true,
-    };
-
-#if CONFIG_BROKER_URL_FROM_STDIN
-    char line[128];
-
-    if (strcmp(mqtt5_cfg.uri, "FROM_STDIN") == 0)
+    while (true)
     {
-        int count = 0;
-        printf("Please enter url of mqtt broker\n");
-        while (count < 128)
+        if (xQueueReceive(gpio_evt_queue, &io_num, portMAX_DELAY))
         {
-            int c = fgetc(stdin);
-            if (c == '\n')
+            uint32_t current_time = xTaskGetTickCount() * portTICK_PERIOD_MS;
+
+            if (current_time - last_isr_time > DEBOUNCE_TIME_MS)
             {
-                line[count] = '\0';
-                break;
+                last_isr_time = current_time;
+
+                int estado_atual = gpio_get_level(io_num);
+                ESP_LOGI(TAG, "Botão GPIO[%d] pressionado. Estado estável: %d", (int)io_num, estado_atual);
+                if (estado_atual == 1)
+                {
+                    char payload[] = "1";
+
+                    if (mqtt_connected)
+                    {
+                        esp_mqtt_client_publish(client_handle, MQTT_TOPIC, payload, 0, 1, 0);
+                        ESP_LOGI(TAG, "Publicado no tópico '%s', payload: '%s'", MQTT_TOPIC, payload);
+                    }
+                    else
+                    {
+                        ESP_LOGW(TAG, "Não conectado ao MQTT. Publicação cancelada.");
+                    }
+                }
             }
-            else if (c > 0 && c < 127)
-            {
-                line[count] = c;
-                ++count;
-            }
-            vTaskDelay(10 / portTICK_PERIOD_MS);
         }
-        mqtt5_cfg.broker.address.uri = line;
-        printf("Broker url: %s\n", line);
     }
-    else
-    {
-        ESP_LOGE(TAG, "Configuration mismatch: wrong broker url");
-        abort();
-    }
-#endif /* CONFIG_BROKER_URL_FROM_STDIN */
+}
 
-    esp_mqtt_client_handle_t client = esp_mqtt_client_init(&mqtt5_cfg);
+static void mqtt_app_start(void)
+{
+    esp_mqtt_client_config_t mqtt_cfg = {
+        .broker.address.uri = CONFIG_BROKER_URL,
+    };
+    client_handle = esp_mqtt_client_init(&mqtt_cfg);
+    esp_mqtt_client_register_event(client_handle, ESP_EVENT_ANY_ID, mqtt_event_handler, NULL);
+    esp_mqtt_client_start(client_handle);
+}
 
-    /* Set connection properties and user properties */
-    esp_mqtt5_client_set_user_property(&connect_property.user_property, user_property_arr, USE_PROPERTY_ARR_SIZE);
-    esp_mqtt5_client_set_user_property(&connect_property.will_user_property, user_property_arr, USE_PROPERTY_ARR_SIZE);
-    esp_mqtt5_client_set_connect_property(client, &connect_property);
+static void configure_button_interrupt(void)
+{
+    gpio_config_t config_pino = {
+        .pin_bit_mask = (1ULL << BTN_GPIO),
+        .mode = GPIO_MODE_INPUT,
+        .pull_up_en = 1,
+        .pull_down_en = 0,
+        .intr_type = GPIO_INTR_ANYEDGE};
+    gpio_config(&config_pino);
 
-    /* If you call esp_mqtt5_client_set_user_property to set user properties, DO NOT forget to delete them.
-     * esp_mqtt5_client_set_connect_property will malloc buffer to store the user_property and you can delete it after
-     */
-    esp_mqtt5_client_delete_user_property(connect_property.user_property);
-    esp_mqtt5_client_delete_user_property(connect_property.will_user_property);
-
-    /* The last argument may be used to pass data to the event handler, in this example mqtt_event_handler */
-    esp_mqtt_client_register_event(client, ESP_EVENT_ANY_ID, mqtt5_event_handler, NULL);
-    esp_mqtt_client_start(client);
+    gpio_install_isr_service(0);
+    gpio_isr_handler_add(BTN_GPIO, gpio_isr_handler, (void *)BTN_GPIO);
 }
 
 void app_main(void)
 {
-
-    // Inicializa o GPIO para o LED
-    gpio_reset_pin(BLINK_GPIO);
-    gpio_set_direction(BLINK_GPIO, GPIO_MODE_OUTPUT);
-    ESP_LOGI(TAG, "[APP] Startup..");
-    ESP_LOGI(TAG, "[APP] Free memory: %" PRIu32 " bytes", esp_get_free_heap_size());
-    ESP_LOGI(TAG, "[APP] IDF version: %s", esp_get_idf_version());
-
-    esp_log_level_set("*", ESP_LOG_INFO);
-    esp_log_level_set("mqtt_client", ESP_LOG_VERBOSE);
-    esp_log_level_set("mqtt_example", ESP_LOG_VERBOSE);
-    esp_log_level_set("transport_base", ESP_LOG_VERBOSE);
-    esp_log_level_set("esp-tls", ESP_LOG_VERBOSE);
-    esp_log_level_set("transport", ESP_LOG_VERBOSE);
-    esp_log_level_set("outbox", ESP_LOG_VERBOSE);
-
+    ESP_LOGI(TAG, "[APP] Inicializando...");
     ESP_ERROR_CHECK(nvs_flash_init());
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
 
-    /* This helper function configures Wi-Fi or Ethernet, as selected in menuconfig.
-     * Read "Establishing Wi-Fi or Ethernet Connection" section in
-     * examples/protocols/README.md for more information about this function.
-     */
     ESP_ERROR_CHECK(example_connect());
 
-    mqtt5_app_start();
+    mqtt_app_start();
+
+    gpio_evt_queue = xQueueCreate(10, sizeof(uint32_t));
+
+    xTaskCreate(button_publish_task, "button_publish_task", 2048, NULL, 10, NULL);
+
+    configure_button_interrupt();
+
+    ESP_LOGI(TAG, "Inicialização completa. Aguardando por interrupções do botão...");
 }
